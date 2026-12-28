@@ -3552,42 +3552,113 @@ function displayArticleContentInIframe (dirEntry, htmlArticle) {
         for (var i = collapsedBlocks.length; i--;) {
             collapsedBlocks[i].classList.add('open-block');
         }
-        var cssCount = 0;
+        var archive = selectedArchive;
+        var links = Array.prototype.slice.call(
+            iframe.querySelectorAll('link[data-kiwixurl]')
+        );
+        var cssCount = links.length;
         var cssFulfilled = 0;
-        Array.prototype.slice.call(iframe.querySelectorAll('link[data-kiwixurl]')).forEach(function (link) {
-            cssCount++;
-            var linkUrl = link.getAttribute('data-kiwixurl');
-            var url = decodeURIComponent(selectedArchive.zimType === 'zimit' ? linkUrl : uiUtil.removeUrlParameters(linkUrl));
-            if (selectedArchive.cssCache.has(url)) {
-                var nodeContent = selectedArchive.cssCache.get(url);
-                if (/stylesheet/i.test(link.rel)) uiUtil.replaceCSSLinkWithInlineCSS(link, nodeContent);
-                else uiUtil.feedNodeWithDataURI(link, 'href', nodeContent, link.type || 'image');
-                cssFulfilled++;
-            } else {
-                if (params.assetsCache) document.getElementById('cachingAssets').style.display = '';
-                selectedArchive.getDirEntryByPath(url).then(function (dirEntry) {
-                    if (!dirEntry) {
-                        selectedArchive.cssCache.set(url, ''); // Prevent repeated lookups of this unfindable asset
-                        throw new Error('DirEntry ' + typeof dirEntry);
+
+        function isCurrentArticle () {
+            return archive === selectedArchive &&
+                iframeArticleContent.contentDocument === iframe;
+        }
+
+        async function loadLinkedResource (link) {
+            var url;
+            var title;
+
+            try {
+                if (!isCurrentArticle()) return;
+
+                var linkUrl = link.getAttribute('data-kiwixurl');
+
+                url = decodeURIComponent(archive.zimType === 'zimit'
+                    ? linkUrl
+                    : uiUtil.removeUrlParameters(linkUrl));
+
+                if (archive.cssCache.has(url)) {
+                    var cachedContent = archive.cssCache.get(url);
+
+                    if (!link.parentNode || !cachedContent) return;
+
+                    if (/stylesheet/i.test(link.rel)) {
+                        uiUtil.replaceCSSLinkWithInlineCSS(link, cachedContent);
+                    } else {
+                        uiUtil.feedNodeWithDataURI(
+                            link, 'href', cachedContent, link.type || 'image'
+                        );
                     }
-                    var mimetype = dirEntry.getMimetype();
-                    var readFile = /^text\//i.test(mimetype) ? 'readUtf8File' : 'readBinaryFile';
-                    return selectedArchive[readFile](dirEntry, function (fileDirEntry, content) {
-                        var fullUrl = fileDirEntry.namespace + '/' + fileDirEntry.url;
-                        if (params.assetsCache) selectedArchive.cssCache.set(fullUrl, content);
-                        if (/text\/css/i.test(mimetype)) uiUtil.replaceCSSLinkWithInlineCSS(link, content);
-                        else uiUtil.feedNodeWithDataURI(link, 'href', content, mimetype);
-                        cssFulfilled++;
-                        renderIfCSSFulfilled(fileDirEntry.url);
-                    });
-                }).catch(function (e) {
-                    console.error('Could not find DirEntry for link element: ' + url, e);
-                    cssCount--;
-                    renderIfCSSFulfilled();
+
+                    return;
+                }
+
+                if (params.assetsCache) {
+                    document.getElementById('cachingAssets').style.display = '';
+                }
+
+                var entry = await archive.getDirEntryByPath(url);
+
+                if (!isCurrentArticle()) return;
+
+                if (!entry) {
+                    // Prevent repeated lookups of an unavailable asset.
+                    archive.cssCache.set(url, '');
+                    throw new Error('Directory entry not found');
+                }
+
+                var mimetype = entry.getMimetype();
+                var readFile = /^text\//i.test(mimetype)
+                    ? 'readUtf8File'
+                    : 'readBinaryFile';
+
+                var content;
+                var fullUrl;
+
+                await archive[readFile](entry, function (fileDirEntry, data) {
+                    fullUrl = fileDirEntry.namespace + '/' + fileDirEntry.url;
+                    title = fileDirEntry.url;
+                    content = data;
                 });
+
+                if (!isCurrentArticle() || !link.parentNode) return;
+
+                if (/text\/css/i.test(mimetype)) {
+                    try {
+                        content = await uiUtil.resolveCSSResources(
+                            content, fullUrl, archive
+                        );
+                    } catch (error) {
+                        console.warn('Could not resolve CSS resources:', fullUrl, error);
+                    }
+
+                    if (!isCurrentArticle() || !link.parentNode) return;
+
+                    uiUtil.replaceCSSLinkWithInlineCSS(link, content);
+                } else {
+                    uiUtil.feedNodeWithDataURI(link, 'href', content, mimetype);
+                }
+
+                if (params.assetsCache) {
+                    archive.cssCache.set(url, content);
+                }
+            } catch (error) {
+                if (isCurrentArticle()) {
+                    console.error('Could not load linked resource:', url, error);
+                }
+            } finally {
+                if (isCurrentArticle()) {
+                    cssFulfilled++;
+                    renderIfCSSFulfilled(title);
+                }
             }
-        });
-        renderIfCSSFulfilled();
+        }
+
+        if (cssCount === 0) {
+            renderIfCSSFulfilled();
+        } else {
+            links.forEach(loadLinkedResource);
+        }
 
         // Some pages are extremely heavy to render, so we prevent rendering by keeping the iframe hidden
         // until all CSS content is available [kiwix-js #381]

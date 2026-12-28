@@ -702,6 +702,58 @@ function removeUrlParameters (url) {
 }
 
 /**
+ * Resolves a relative CSS resource URL against its stylesheet path.
+ *
+ * @param {String} resourceUrl The resource URL from the CSS
+ * @param {String} stylesheetPath The stylesheet's path inside the archive
+ * @returns {String|null} The resolved archive path, or null if skipped
+ */
+function resolveCSSResourcePath (resourceUrl, stylesheetPath) {
+    var url = resourceUrl.trim();
+
+    if (!url || /^(?:[a-z][a-z0-9+.-]*:|\/|#|\?)/i.test(url)) {
+        return null;
+    }
+
+    try {
+        return deriveZimUrlFromRelativeUrl(url, stylesheetPath);
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Retrieves an image or font referenced by an archived stylesheet.
+ *
+ * @param {Object} archive The selected ZIM archive
+ * @param {String} path The resolved archive resource path
+ * @returns {Promise<String|null>} The resource as a data URI, or null
+ */
+async function getCSSResourceDataURI (archive, path) {
+    if (!path) return null;
+
+    try {
+        var entry = await archive.getDirEntryByPath(path);
+
+        if (!entry) return null;
+
+        var mimeType = entry.getMimetype();
+
+        if (!/^(?:image\/|font\/|application\/(?:font-|x-font-|vnd\.ms-fontobject))/i.test(mimeType)) {
+            return null;
+        }
+
+        var content = await entry.readData();
+
+        if (!content || !content.byteLength) return null;
+
+        return await getDataUriFromUint8Array(content, mimeType);
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Derives the URL.pathname from a relative or semi-relative URL using the given base ZIM URL
  *
  * @param {String} url The (URI-encoded) URL to convert (e.g. "Einstein", "../Einstein",
@@ -724,6 +776,59 @@ function deriveZimUrlFromRelativeUrl (url, base) {
     };
     var zimUrl = deriveZimUrl(url, dummy + base);
     return decodeURIComponent(zimUrl.pathname.replace(/^\//, ''));
+}
+
+/**
+ * Resolves relative image and font URLs in an archived stylesheet.
+ * Reuses resource lookups within the same stylesheet.
+ *
+ * @param {String} cssContent The original stylesheet content
+ * @param {String} stylesheetPath The stylesheet's archive path
+ * @param {Object} archive The selected ZIM archive
+ * @returns {Promise<String>} The transformed stylesheet
+ */
+async function resolveCSSResources (cssContent, stylesheetPath, archive) {
+    var resourceCache = new Map();
+    var result = '';
+    var lastIndex = 0;
+
+    // Skip comments and quoted strings outside url() expressions.
+    var pattern = /\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\burl\(\s*(?:"([^"\\]*)"|'([^'\\]*)'|([^'"\s()\\]+))\s*\)/gi;
+
+    var match;
+
+    while ((match = pattern.exec(cssContent)) !== null) {
+        var resourceUrl = match[1] || match[2] || match[3];
+
+        if (!resourceUrl) continue;
+
+        var path = resolveCSSResourcePath(resourceUrl, stylesheetPath);
+
+        if (!path) continue;
+
+        if (!resourceCache.has(path)) {
+            var resource = await getCSSResourceDataURI(archive, path);
+            resourceCache.set(path, resource);
+        }
+
+        var dataURI = resourceCache.get(path);
+
+        if (!dataURI) continue;
+
+        var fragmentIndex = resourceUrl.indexOf('#');
+        var fragment = fragmentIndex === -1
+            ? ''
+            : resourceUrl.slice(fragmentIndex)
+                .replace(/"/g, '%22')
+                .replace(/[\r\n\f]/g, '');
+
+        result += cssContent.slice(lastIndex, match.index);
+        result += 'url("' + dataURI + fragment + '")';
+
+        lastIndex = pattern.lastIndex;
+    }
+
+    return result + cssContent.slice(lastIndex);
 }
 
 /**
@@ -2078,6 +2183,9 @@ export default {
     determineCanvasElementsWorkaround: determineCanvasElementsWorkaround,
     replaceCSSLinkWithInlineCSS: replaceCSSLinkWithInlineCSS,
     deriveZimUrlFromRelativeUrl: deriveZimUrlFromRelativeUrl,
+    resolveCSSResourcePath: resolveCSSResourcePath,
+    getCSSResourceDataURI: getCSSResourceDataURI,
+    resolveCSSResources: resolveCSSResources,
     setUpTOC: setUpTOC,
     closeTOC: closeTOC,
     toggleNavbar: toggleNavbar,
